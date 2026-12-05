@@ -2,13 +2,14 @@ package main
 
 import (
 	"bufio"
+	"context"
 	"io"
 	"log"
 	"net/http"
 	"sync"
 	"time"
 
-	"github.com/gorilla/websocket"
+	"github.com/coder/websocket"
 )
 
 const (
@@ -23,23 +24,16 @@ const (
 
 	// Send pings to peer with this period. Must be less than pongWait.
 	pingPeriod = (pongWait * 9) / 10
-
-	// Time to wait before force close on connection.
-	closeGracePeriod = 10 * time.Second
 )
 
-var upgrader = websocket.Upgrader{}
-
-func pumpStdin(ws *websocket.Conn, w io.Writer) {
+func pumpStdin(ctx context.Context, ws *websocket.Conn, w io.Writer) {
 	defer func() {
 		log.Print("Closing stdin websocket")
-		ws.Close()
+		ws.CloseNow()
 	}()
 	ws.SetReadLimit(maxMessageSize)
-	ws.SetReadDeadline(time.Now().Add(pongWait))
-	ws.SetPongHandler(func(string) error { ws.SetReadDeadline(time.Now().Add(pongWait)); return nil })
 	for {
-		_, message, err := ws.ReadMessage()
+		_, message, err := ws.Read(ctx)
 		if err != nil {
 			break
 		}
@@ -51,14 +45,14 @@ func pumpStdin(ws *websocket.Conn, w io.Writer) {
 	}
 }
 
-func pumpStdout(ws *websocket.Conn, r io.Reader, done chan struct{}) {
-	defer func() {
-	}()
+func pumpStdout(ctx context.Context, ws *websocket.Conn, r io.Reader, done chan struct{}) {
 	s := bufio.NewScanner(r)
 	for s.Scan() {
-		ws.SetWriteDeadline(time.Now().Add(writeWait))
-		if err := ws.WriteMessage(websocket.TextMessage, s.Bytes()); err != nil {
-			ws.Close()
+		writeCtx, cancel := context.WithTimeout(ctx, writeWait)
+		err := ws.Write(writeCtx, websocket.MessageText, s.Bytes())
+		cancel()
+		if err != nil {
+			ws.CloseNow()
 			break
 		}
 	}
@@ -68,22 +62,25 @@ func pumpStdout(ws *websocket.Conn, r io.Reader, done chan struct{}) {
 	close(done)
 
 	log.Print("Closing stdout websocket")
-	ws.SetWriteDeadline(time.Now().Add(writeWait))
-	ws.WriteMessage(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.CloseNormalClosure, ""))
-	time.Sleep(closeGracePeriod)
-	ws.Close()
+	ws.Close(websocket.StatusNormalClosure, "")
 }
 
-func ping(ws *websocket.Conn, done chan struct{}) {
+func ping(ctx context.Context, ws *websocket.Conn, done chan struct{}) {
 	ticker := time.NewTicker(pingPeriod)
 	defer ticker.Stop()
 	for {
 		select {
 		case <-ticker.C:
-			if err := ws.WriteControl(websocket.PingMessage, []byte{}, time.Now().Add(writeWait)); err != nil {
+			pingCtx, cancel := context.WithTimeout(ctx, writeWait)
+			err := ws.Ping(pingCtx)
+			cancel()
+			if err != nil {
 				log.Println("ping:", err)
+				return
 			}
 		case <-done:
+			return
+		case <-ctx.Done():
 			return
 		}
 	}
@@ -117,7 +114,7 @@ func closeProcesses() error {
 }
 
 func (p *process) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	ws, err := upgrader.Upgrade(w, r, nil) // HL
+	ws, err := websocket.Accept(w, r, nil) // HL
 	if err != nil {
 		log.Print("upgrade: ", err)
 		return
@@ -129,12 +126,18 @@ func (p *process) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	procsToClose = append(procsToClose, p)
 	procsToCloseMutex.Unlock()
 
-	defer ws.Close() // HL
+	defer ws.CloseNow() // HL
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
 
 	err = p.Start() // HL
 	if err != nil {
 		log.Print("start: ", err)
-		ws.WriteMessage(websocket.TextMessage, []byte("Internal server error."))
+		writeCtx, writeCancel := context.WithTimeout(ctx, writeWait)
+		ws.Write(writeCtx, websocket.MessageText, []byte("Internal server error."))
+		writeCancel()
+		ws.Close(websocket.StatusInternalError, "internal server error")
 		return
 	}
 	defer func() {
@@ -145,10 +148,10 @@ func (p *process) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}()
 
 	stdoutDone := make(chan struct{})
-	go pumpStdout(ws, p, stdoutDone) // HL
-	go ping(ws, stdoutDone)
+	go pumpStdout(ctx, ws, p, stdoutDone) // HL
+	go ping(ctx, ws, stdoutDone)
 
-	pumpStdin(ws, p) // HL
+	pumpStdin(ctx, ws, p) // HL
 
 	<-stdoutDone
 }
